@@ -8,7 +8,8 @@
 //! The lines between two regions are loose code, evaluated a line or a
 //! selection at a time. Where they are a program they are formatted as one.
 //! Often they are not (`x = Synth(\a)` and under it `x.free`, with no
-//! semicolon), and then they are left as they are written.
+//! semicolon), and then they are left as they are written, but for the
+//! blanks that end a line: no line the formatter writes ends in one.
 
 use crate::grammar;
 use anyhow::{Result, bail};
@@ -120,6 +121,39 @@ pub fn line_end(src: &str, mut from: usize) -> usize {
     bytes.len()
 }
 
+/// `text` without the blanks that end its lines: a part of a file that is
+/// copied as it is written, which no rule sees, ends where a line ends, and
+/// no line the formatter writes ends in a blank. What stands inside a
+/// string, a symbol, a character or a comment of several lines is not a
+/// blank that ends a line of code, and stays.
+pub fn without_trailing_blanks(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    // Where what is not yet copied begins, and where the last token that
+    // may hold blanks of its own ends: the line is trimmed no further.
+    let (mut copied, mut token_end, mut i) = (0, 0, 0);
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'\n' {
+            let mut end = i;
+            while end > token_end.max(copied) && matches!(bytes[end - 1], b' ' | b'\t') {
+                end -= 1;
+            }
+            out.push_str(&text[copied..end]);
+            copied = i;
+            i += 1;
+        } else if let Some(end) = not_code(bytes, i) {
+            // (A comment to the end of its line is trimmed with the line.)
+            if !bytes[i..].starts_with(b"//") {
+                token_end = end;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Whether no token stands between `from` and the end of its line, or the
 /// first that does is a `;`.
 fn ends_its_line(bytes: &[u8], mut from: usize) -> bool {
@@ -199,8 +233,8 @@ pub enum Part {
     /// Loose code with the blank lines around it, and whether its code is a
     /// program (`is_program`).
     Loose { text: Range<usize>, program: bool },
-    /// What is left as it is written: blank lines, and what shares the line
-    /// of a region's `)`.
+    /// What is left as it is written, but for the blanks that end a line:
+    /// blank lines, and what shares the line of a region's `)`.
     AsWritten(Range<usize>),
 }
 
@@ -422,6 +456,50 @@ mod tests {
                 file(&region_formatted()),
                 "{loose:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_no_line_of_a_file_of_regions_ends_in_a_blank() {
+        // After a region's closing bracket, with a comment there or not; on
+        // a line of blanks, which is left empty; in loose code, a program
+        // or not; before the first region and after the last.
+        let src = "s.boot ;  \n \t\n(\nx = 1;\n)   \n  \n(\ny = 2;\n)\t // why  \nx = Synth(\\a)  \nx.free\t\n\n(\nz = 3;\n) \n   \n";
+        let want = "s.boot;\n\n(\nx = 1;\n)\n\n(\ny = 2;\n)\t // why\nx = Synth(\\a)\nx.free\n\n(\nz = 3;\n)\n\n";
+        assert_eq!(format_source(src).unwrap(), want);
+        assert_eq!(format_source(want).unwrap(), want);
+        // One region, and none: the file is one program, and was right.
+        assert_eq!(format_source("(\nx = 1;\n) \n").unwrap(), "(\nx = 1;\n)\n");
+        assert_eq!(
+            format_source("x = 1;   \ny = 2; \n").unwrap(),
+            "x = 1;\ny = 2;\n"
+        );
+    }
+
+    #[test]
+    fn test_a_blank_that_ends_a_line_inside_a_string_a_character_or_a_comment_stays() {
+        // In loose code that is no program, and beside a closing bracket:
+        // what is written inside a string, a symbol or a comment of several
+        // lines is the writer's, and the blank of `$ ` is the character.
+        let loose = "x = \"a  \nb\"  \ny = 'c \nd'\t\nz = $ \nx.postln \n";
+        let kept = "x = \"a  \nb\"\ny = 'c \nd'\nz = $ \nx.postln\n";
+        let file =
+            |loose: &str, end: &str| format!("{loose}{REGION} /* a  \n b */{end}\n\n{REGION}\n");
+        let formatted = file(kept, "").replace(REGION, &region_formatted());
+        assert_eq!(format_source(&file(loose, "  ")).unwrap(), formatted);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+        // A line comment is trimmed with its line; a string never closed
+        // is all string; and no letter of any width is cut in two.
+        for (text, want) in [
+            ("a  // b \t\n \nc ", "a  // b\n\nc"),
+            ("a \"b  \nc  \n", "a \"b  \nc  \n"),
+            (
+                "$\u{e9}  \n\"\u{e9}\" \n\u{e9} ",
+                "$\u{e9}\n\"\u{e9}\"\n\u{e9}",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(super::without_trailing_blanks(text), want, "{text:?}");
         }
     }
 

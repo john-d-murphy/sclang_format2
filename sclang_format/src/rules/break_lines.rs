@@ -39,7 +39,12 @@ use tree_sitter::Node;
 ///    be; a block that ends a line too wide is opened whatever stands
 ///    before it, and that is then broken in its turn. What parentheses or
 ///    brackets hold stands on one line when it fits there, and otherwise
-///    has an item to a line (a key and its value together). An item still
+///    has an item to a line (a key and its value together). Data is
+///    filled instead, as many items to a line as fit: an array whose items
+///    are all plain (a number, a symbol, a string, a character, `true` or
+///    `false`, or messages to one with plain arguments: `\g1.held(6)`) and
+///    no wider than twenty columns each, and the arguments of a call that
+///    are all numbers. An item still
 ///    too wide that is a chain breaks before its operators, level with its
 ///    first operand, as Black breaks one; then its brackets are opened.
 ///    The statements of a block get a line each.
@@ -210,6 +215,38 @@ fn unwrapped(mut node: Node) -> Node {
         node = child;
     }
     node
+}
+
+/// The widest an item of an array that is filled may be, in columns.
+const WIDEST_FILLED: usize = 20;
+
+/// Whether `node` is a number, signed or not.
+fn is_number(node: Node) -> bool {
+    let node = unwrapped(node);
+    let signed = || node.child(0).is_some_and(|sign| sign.kind() == "-");
+    match node.kind() {
+        "number" => true,
+        "unary_expression" => signed() && node.child(1).is_some_and(is_number),
+        _ => false,
+    }
+}
+
+/// Whether `node` is plain: a number, a symbol, a string, a character,
+/// `true` or `false`; or messages to one of those, whose arguments, where
+/// they have any, are plain themselves. No name, operator, key or bracket
+/// of another kind stands in it.
+fn is_plain(node: Node) -> bool {
+    let node = unwrapped(node);
+    let mut cursor = node.walk();
+    match node.kind() {
+        "symbol" | "string" | "char" | "bool" => true,
+        // What the messages are sent to, and each message.
+        "function_call" => node.children(&mut cursor).all(is_plain),
+        "method_call" | "parameter_call_list" => node.children(&mut cursor).all(|part| {
+            matches!(part.kind(), "." | "method_name" | "(" | ")" | ",") || is_plain(part)
+        }),
+        _ => is_number(node),
+    }
 }
 
 /// The block an argument of a call is, when it is one: named or not.
@@ -997,10 +1034,10 @@ impl<'a> Layout<'a> {
     }
 
     /// What `brackets` hold, on lines at `depth` that begin after `head`:
-    /// on one line when it fits there; otherwise an item to a line, and an
-    /// item that is a chain and too wide for its line, a line to each
-    /// operator. The items of a `switch`, whose value stays on its first
-    /// line, always get lines.
+    /// on one line when it fits there; otherwise filled, where it is data
+    /// (see `is_filled`), or an item to a line, and an item that is a chain
+    /// and too wide for its line, a line to each operator. The items of a
+    /// `switch`, whose value stays on its first line, always get lines.
     fn items(&mut self, brackets: &Brackets<'a>, head: Node<'a>, is_switch: bool, depth: usize) {
         self.break_after(head, depth);
         let mut items = items_of(brackets);
@@ -1023,6 +1060,16 @@ impl<'a> Layout<'a> {
                 && items.len().is_multiple_of(2)
                 && items.iter().step_by(2).all(is_key)
                 && !items.iter().all(is_key));
+        if !in_pairs && !stays_open && self.is_filled(brackets, &items) {
+            let mut from = from;
+            for pair in items.windows(2) {
+                if !self.fits(from, pair[1].1.end_byte(), depth) {
+                    self.break_after(pair[0].1, depth);
+                    from = pair[1].0.start_byte();
+                }
+            }
+            return;
+        }
         let mut above: Option<Node> = None;
         for group in items.chunks(if in_pairs { 2 } else { 1 }) {
             let (first, last) = (group[0].0, group[group.len() - 1].1);
@@ -1042,6 +1089,23 @@ impl<'a> Layout<'a> {
             }
             above = Some(last);
         }
+    }
+
+    /// Whether `items`, which `brackets` hold and which do not fit on one
+    /// line, are filled, as many to a line as fit: the items of an array
+    /// that are all plain and no wider than `WIDEST_FILLED`, and the
+    /// arguments of a call that are all numbers. Data is read along the
+    /// line; anything else has a line to an item.
+    fn is_filled(&self, brackets: &Brackets, items: &[(Node, Node)]) -> bool {
+        let short = |item: Node| self.columns(item.start_byte(), item.end_byte()) <= WIDEST_FILLED;
+        let (from, to) = (brackets.open.end_byte(), brackets.close.start_byte());
+        let owner = brackets.open.parent().map_or("", |owner| owner.kind());
+        !self.must_break(from, to)
+            && match owner {
+                "collection" => items.iter().all(|item| is_plain(item.0) && short(item.0)),
+                "function_call" | "method_call" => items.iter().all(|item| is_number(item.0)),
+                _ => false,
+            }
     }
 
     /// The tests and blocks of a `case`, or of a `switch` written with
@@ -1773,17 +1837,13 @@ mod tests {
             ),
             "x = (\n    freq: 440,\n    amp: 0.1,\n    pan: 0,\n    instrument: \\default,\n    sustain: 1.5,\n    legato: 0.8,\n    stretch: 1.0\n);\n"
         );
-        // An array of plain things is no different: on one line between
-        // its brackets when it fits there, and one to a line when not.
+        // An array of plain things stands on one line between its brackets
+        // when it fits there, like any other.
         assert_eq!(
             format(
                 "x = [\\alpha, \\beta, \\gamma, \\delta, \\epsilon, \\zeta, \\eta, \\theta, \\iota, \\kappa];\n"
             ),
             "x = [\n    \\alpha, \\beta, \\gamma, \\delta, \\epsilon, \\zeta, \\eta, \\theta, \\iota, \\kappa\n];\n"
-        );
-        assert_eq!(
-            format(&format!("x = [{}];\n", ["100000"; 12].join(", "))),
-            format!("x = [\n{}\n];\n", ["    100000"; 12].join(",\n"))
         );
         // The array is opened, and the block in it, still too wide on its
         // own line, then.
@@ -1792,6 +1852,64 @@ mod tests {
             format(&format!("x = [1, 2, {{ |a| {long} }}, 4];\n")),
             format!("x = [\n    1,\n    2,\n    {{ |a|\n        {long}\n    }},\n    4\n];\n")
         );
+    }
+
+    #[test]
+    fn test_an_array_of_short_plain_things_too_long_for_a_line_is_filled() {
+        // As many to a line as fit, where every item is a number, a
+        // symbol, a string or a character, or messages to one of those.
+        assert_eq!(
+            format(&format!("x = [{}];\n", ["100000"; 12].join(", "))),
+            format!(
+                "x = [\n    {},\n    {}\n];\n",
+                ["100000"; 9].join(", "),
+                ["100000"; 3].join(", ")
+            )
+        );
+        assert_layout(
+            "var bass = [\n    \\g1.held(6), \\d1.held(8), \\e1.held(8), \\d1.held(4), \\g1.held(6),\n    \\g1.held(6), \\d1.held(8), \\e1.held(4), \\e1.held(4), \\e1.held(4),\n    \\e1.held(2), \\g1.held(4)\n].sixteenths;\n",
+        );
+        assert_layout(
+            "x = [\n    -1, 0.5, \\alpha, \"beta\", $c, 1.bar, 3.loud(0.68), -1, 0.5, \\alpha, \"beta\",\n    $c, 1.bar, 3.loud(0.68), -1, 0.5, \\alpha, \"beta\", $c, 1.bar, 3.loud(0.68)\n];\n",
+        );
+        // One item to a line, as before: where an item is a name or holds
+        // one, or brackets of its own, or is wider than twenty columns;
+        let one_to_a_line = |items: &[&str]| {
+            let src = format!("x = [{}];\n", items.join(", "));
+            assert!(src.len() > 81, "{src}");
+            assert_eq!(
+                format(&src),
+                format!("x = [\n    {}\n];\n", items.join(",\n    "))
+            );
+        };
+        for last in ["offset", "3.loud(offset)", "1000 + 1", "loud(3)"] {
+            one_to_a_line(&[&["100000"; 11][..], &[last][..]].concat());
+        }
+        one_to_a_line(&["[100000, 100000]"; 6]);
+        one_to_a_line(&["\"a string of some length\""; 4]);
+        // where the last is followed by a comma;
+        assert_layout(&format!("x = [\n{}\n];\n", ["    100000,"; 12].join("\n")));
+        // and keys and values still share a line.
+        assert_layout(
+            "x = [\n    \\freq, 440,\n    \\amp, 0.1,\n    \\pan, 0,\n    \\dur, 0.25,\n    \\legato, 0.8,\n    \\stretch, 1.0,\n    \\sustain, 1.5,\n    \\detune, 0.3\n];\n",
+        );
+    }
+
+    #[test]
+    fn test_the_arguments_of_a_call_are_filled_only_where_all_are_numbers() {
+        assert_layout(
+            "x.loud(\n    0.81, 0.67, 0.61, 0.56, 0.49, 0.44, 0.39, 0.34, 0.28, 0.24, 0.19, 0.14,\n    0.11, -0.07, 0.04, 0.04\n);\n",
+        );
+        // Symbols are arguments like any others, and so are numbers with
+        // names.
+        assert_layout(&format!(
+            "x.cue(\n    {}\n);\n",
+            ["\\alphabet"; 9].join(",\n    ")
+        ));
+        assert_layout(&format!(
+            "x.loud(\n    {},\n    last: 0.81\n);\n",
+            ["100000"; 11].join(",\n    ")
+        ));
     }
 
     #[test]

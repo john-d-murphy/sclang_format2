@@ -19,7 +19,10 @@ pub use engine::IndentStyle;
 /// A file that is no one program is taken as a file of regions (see
 /// `regions`): each region is formatted as the program it is. So are the
 /// lines between two regions where they are a program; where they are not
-/// one, they are left as they are written.
+/// one, they are left as they are written. No line of the result ends in a
+/// blank, in a region or outside one, but inside a string, a symbol or a
+/// comment of several lines, and in what the writer asked to be left
+/// (`// fmt: off`).
 ///
 /// Every line break is written `\n`: a carriage return, with a `\n` after
 /// it or alone, is read as the line break it stands for (sclang ends a `//`
@@ -53,6 +56,9 @@ pub fn format_source_with(
         bail!("parse error at line {line}");
     }
     let mut out = String::with_capacity(src.len());
+    // What no rule sees is copied as it is written, but for the blanks that
+    // end its lines: `trailing_whitespace` only reads a program.
+    let as_written = regions::without_trailing_blanks;
     for part in regions::parts(src, &regions)? {
         match part {
             Part::Region(region) => match program(&src[region.clone()])? {
@@ -78,14 +84,16 @@ pub fn format_source_with(
                         let to = src[code.end..text.end]
                             .find('\n')
                             .map_or(text.end, |at| code.end + at);
-                        out.push_str(&src[text.start..from]);
+                        out.push_str(&as_written(&src[text.start..from]));
                         out.push_str(formatted.trim_end_matches('\n'));
-                        out.push_str(&src[to..text.end]);
+                        out.push_str(&as_written(&src[to..text.end]));
                     }
-                    Err(_) => out.push_str(&src[text]),
+                    Err(_) => out.push_str(&as_written(&src[text])),
                 }
             }
-            Part::Loose { text, .. } | Part::AsWritten(text) => out.push_str(&src[text]),
+            Part::Loose { text, .. } | Part::AsWritten(text) => {
+                out.push_str(&as_written(&src[text]));
+            }
         }
     }
     Ok(out)

@@ -22,13 +22,8 @@ c = [
 
 // long event: also should remain multi-line
 (
-    instrument: \default,
-    freq: 440,
-    amp: 0.1,
-    attack: 0.001,
-    decay: 0.2,
-    sustain: 0.8,
-    release: 1.5
+    instrument: \default, freq: 440, amp: 0.1, attack: 0.001, decay: 0.2,
+    sustain: 0.8, release: 1.5
 );
 
 // array with inline comment – should not be collapsed

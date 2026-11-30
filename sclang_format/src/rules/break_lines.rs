@@ -43,8 +43,9 @@ use tree_sitter::Node;
 ///    filled instead, as many items to a line as fit: an array whose items
 ///    are all plain (a number, a symbol, a string, a character, `true` or
 ///    `false`, or messages to one with plain arguments: `\g1.held(6)`) and
-///    no wider than twenty columns each, and the arguments of a call that
-///    are all numbers. An item still
+///    no wider than twenty columns each; an event whose values are all
+///    plain, a key and its value being an item (`kit: -11`); and the
+///    arguments of a call that are all numbers. An item still
 ///    too wide that is a chain breaks before its operators, level with its
 ///    first operand, as Black breaks one; then its brackets are opened.
 ///    The statements of a block get a line each.
@@ -217,7 +218,8 @@ fn unwrapped(mut node: Node) -> Node {
     node
 }
 
-/// The widest an item of an array that is filled may be, in columns.
+/// The widest an item of an array or an event that is filled may be, in
+/// columns.
 const WIDEST_FILLED: usize = 20;
 
 /// Whether `node` is a number, signed or not.
@@ -247,6 +249,18 @@ fn is_plain(node: Node) -> bool {
         }),
         _ => is_number(node),
     }
+}
+
+/// Whether `node` is a key of an event and a plain value: `freq: 440`.
+fn is_plain_pair(node: Node) -> bool {
+    let mut cursor = node.walk();
+    let parts: Vec<Node> = node.children(&mut cursor).collect();
+    node.kind() == "associative_item"
+        && parts.len() == 2
+        && parts[0].kind() == "event_key"
+        && parts[1].kind() == "item"
+        && parts[1].child_count() == 1
+        && parts[1].child(0).is_some_and(is_plain)
 }
 
 /// The block an argument of a call is, when it is one: named or not.
@@ -1093,9 +1107,11 @@ impl<'a> Layout<'a> {
 
     /// Whether `items`, which `brackets` hold and which do not fit on one
     /// line, are filled, as many to a line as fit: the items of an array
-    /// that are all plain and no wider than `WIDEST_FILLED`, and the
-    /// arguments of a call that are all numbers. Data is read along the
-    /// line; anything else has a line to an item.
+    /// that are all plain and no wider than `WIDEST_FILLED`; the keys of
+    /// an event with their values, where the values are all plain and no
+    /// pair is wider than that; and the arguments of a call that are all
+    /// numbers. Data is read along the line; anything else has a line to
+    /// an item.
     fn is_filled(&self, brackets: &Brackets, items: &[(Node, Node)]) -> bool {
         let short = |item: Node| self.columns(item.start_byte(), item.end_byte()) <= WIDEST_FILLED;
         let (from, to) = (brackets.open.end_byte(), brackets.close.start_byte());
@@ -1103,6 +1119,9 @@ impl<'a> Layout<'a> {
         !self.must_break(from, to)
             && match owner {
                 "collection" => items.iter().all(|item| is_plain(item.0) && short(item.0)),
+                "event" => items
+                    .iter()
+                    .all(|item| is_plain_pair(item.0) && short(item.0)),
                 "function_call" | "method_call" => items.iter().all(|item| is_number(item.0)),
                 _ => false,
             }
@@ -1833,9 +1852,9 @@ mod tests {
         );
         assert_eq!(
             format(
-                "x = (freq: 440, amp: 0.1, pan: 0, instrument: \\default, sustain: 1.5, legato: 0.8, stretch: 1.0);\n"
+                "x = (freq: 440, amp: level, pan: 0, instrument: \\default, sustain: 1.5, legato: 0.8, stretch: 1.0);\n"
             ),
-            "x = (\n    freq: 440,\n    amp: 0.1,\n    pan: 0,\n    instrument: \\default,\n    sustain: 1.5,\n    legato: 0.8,\n    stretch: 1.0\n);\n"
+            "x = (\n    freq: 440,\n    amp: level,\n    pan: 0,\n    instrument: \\default,\n    sustain: 1.5,\n    legato: 0.8,\n    stretch: 1.0\n);\n"
         );
         // An array of plain things stands on one line between its brackets
         // when it fits there, like any other.
@@ -1893,6 +1912,55 @@ mod tests {
         assert_layout(
             "x = [\n    \\freq, 440,\n    \\amp, 0.1,\n    \\pan, 0,\n    \\dur, 0.25,\n    \\legato, 0.8,\n    \\stretch, 1.0,\n    \\sustain, 1.5,\n    \\detune, 0.3\n];\n",
         );
+    }
+
+    #[test]
+    fn test_an_event_of_short_plain_values_too_long_for_a_line_is_filled() {
+        // As an array of plain things is: a key and its value are an item.
+        let mix = "kit: -11, ticks: -11, open: -11, pings: -11, voices: -15, solo: -14, sub: -19, riser: -13, faller: -13, boom: -10, clap: -11, stabs: -11, grains: -9";
+        assert_eq!(
+            format(&format!("var mix = ({mix});\n")),
+            "var mix = (\n    kit: -11, ticks: -11, open: -11, pings: -11, voices: -15, solo: -14,\n    sub: -19, riser: -13, faller: -13, boom: -10, clap: -11, stabs: -11,\n    grains: -9\n);\n"
+        );
+        assert_layout(
+            "var letters = (\n    K: \\kick, k: \\kick.loud(0.3), S: \\snare, s: \\snare.loud(0.63), Z: \\crack,\n    g: \\ghost, h: \\hat, B: \\boom, F: \\faller, R: \\riser\n);\n",
+        );
+        // One that fits on a line between its brackets stands on it.
+        assert_layout(&format!(
+            "var theWholeMixOfIt = (\n    {}\n);\n",
+            "kit: -11, ticks: -11, open: -11, pings: -11, voices: -15, solo: -14"
+        ));
+        // A key and its value to a line, as before: where a value is a
+        // name or holds one, or an operator, or brackets of its own, or the
+        // two are wider than twenty columns;
+        let one_to_a_line = |items: &[&str]| {
+            let src = format!("x = ({});\n", items.join(", "));
+            assert!(src.len() > 81, "{src}");
+            assert_eq!(
+                format(&src),
+                format!("x = (\n    {}\n);\n", items.join(",\n    "))
+            );
+        };
+        for last in [
+            "k: offset",
+            "k: 3.loud(offset)",
+            "k: 1000 + 1",
+            "k: [1, 2]",
+            "k: (a: 1)",
+        ] {
+            one_to_a_line(&[&["key: 100000"; 7][..], &[last][..]].concat());
+        }
+        one_to_a_line(&["key: \"a string of some length\""; 4]);
+        // where the last is followed by a comma;
+        assert_layout(&format!(
+            "x = (\n{}\n);\n",
+            ["    key: 100000,"; 8].join("\n")
+        ));
+        // and the arguments of a call that have names, which are no data.
+        assert_layout(&format!(
+            "x = MBStaff(\n    {}\n);\n",
+            ["name: 100000"; 8].join(",\n    ")
+        ));
     }
 
     #[test]

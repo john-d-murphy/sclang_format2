@@ -50,7 +50,7 @@ impl Rule for IndentByAstLevel {
                 edits.push(TextEdit {
                     start_byte: line.start,
                     end_byte: line.first_non_ws,
-                    replacement: desired_indent.clone(),
+                    replacement: desired_indent,
                 });
             }
         }

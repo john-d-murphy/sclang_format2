@@ -47,7 +47,10 @@ use tree_sitter::Node;
 ///    are all numbers. An item still
 ///    too wide that is a chain breaks before its operators, level with its
 ///    first operand, as Black breaks one; then its brackets are opened.
-///    The statements of a block get a line each.
+///    The statements of a block get a line each. The parameters of a block
+///    that are too wide for the line it is opened on are filled, those
+///    after the first line as deep as its body, as a comment among them
+///    leaves them.
 ///
 /// A block that is the last argument of a call, and the only block among
 /// the arguments, is opened in the parentheses' place when all that stands
@@ -255,6 +258,20 @@ fn block_of(argument: Node) -> Option<Node> {
     inner
         .child(inner.child_count().checked_sub(1)?)
         .filter(|n| n.kind() == "function_block")
+}
+
+/// The parameters of a block that `list` declares, between pipes or after
+/// `arg`, a variable one among them.
+fn parameters_of(list: Node) -> Vec<Node> {
+    let mut cursor = list.walk();
+    let list = list
+        .children(&mut cursor)
+        .find(|n| n.kind() == "pipe_parameter_list")
+        .unwrap_or(list);
+    let mut cursor = list.walk();
+    list.children(&mut cursor)
+        .filter(|n| matches!(n.kind(), "argument" | "pipe_argument"))
+        .collect()
 }
 
 /// What a statement assigns or returns, or the statement itself.
@@ -1029,8 +1046,44 @@ impl<'a> Layout<'a> {
                         .count();
                 self.line(rest, to, depth + 1);
             }
+            // Only width wraps them: what holds something always open (a
+            // comment in a default) is opened by `line`, as it always was.
+            _ if brackets.head.kind() == "parameter_list"
+                && !self.must_break(from, to)
+                && !self.fits(from, to, depth) =>
+            {
+                self.parameters(brackets.head, from, to, depth);
+            }
             _ => self.line(from, to, depth),
         }
+    }
+
+    /// Lays out `from..to`, a line that ends with the parameters of a
+    /// block, which are too wide for it: filled, as many to a line as fit,
+    /// those that go on lines after the first as deep as the block's body,
+    /// where a comment among them puts them too.
+    fn parameters(&mut self, list: Node<'a>, from: usize, to: usize, depth: usize) {
+        let parameters = parameters_of(list);
+        let mut start = from;
+        let mut line_depth = depth;
+        for (i, pair) in parameters.windows(2).enumerate() {
+            // A parameter keeps what follows it on its line: its comma, and
+            // after the last the pipe or semicolon that ends the list.
+            let end = parameters
+                .get(i + 2)
+                .map_or(to, |after| end_of_token_before(*after));
+            if !self.fits(start, end, line_depth) {
+                self.line(
+                    start,
+                    self.code_end(start, pair[1].start_byte()),
+                    line_depth,
+                );
+                self.break_before(pair[1], depth + 1);
+                start = pair[1].start_byte();
+                line_depth = depth + 1;
+            }
+        }
+        self.line(start, to, line_depth);
     }
 
     /// What `brackets` hold, on lines at `depth` that begin after `head`:
@@ -2079,6 +2132,43 @@ mod tests {
                 "x = foo(firstArgumentOfAll, /* why */ secondArgumentOfAll, thirdArgumentOfAll, fourthArgumentOfAll);\n"
             ),
             "x = foo(\n    firstArgumentOfAll,\n    /* why */ secondArgumentOfAll,\n    thirdArgumentOfAll,\n    fourthArgumentOfAll\n);\n"
+        );
+    }
+
+    #[test]
+    fn test_parameters_too_wide_for_their_line_are_filled_as_deep_as_the_body() {
+        // Exactly 80 columns: left whole.
+        let src = format!("f = {{ |{}, b|\n    b\n}};\n", "a".repeat(69));
+        assert_eq!(src.lines().next().unwrap().len(), 80);
+        assert_layout(&src);
+        // One more column breaks before the parameter that does not fit.
+        assert_layout(&format!(
+            "f = {{ |{},\n    b|\n    b\n}};\n",
+            "a".repeat(70)
+        ));
+        for src in [
+            // Filled, with defaults, a rest argument, and no commas.
+            "x = { |out = 0, monomidi = 72, channel = 0, vol = 1, gate = 1, fadein = 0,\n    cutoff = 0.05, curve = 3, groupvol = 1|\n    out\n};\n",
+            "f = { |aaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbb, cccccccccccccccccc, ddddddddddddd,\n    ...rest|\n    rest\n};\n",
+            // A block among arguments on their own lines, and a method.
+            "SynthDef(\n    \\x,\n    { |out = 0, monomidi = 72, channel = 0, vol = 1, gate = 1, fadein = 0,\n        cutoff = 0.05, curve = 3, groupvol = 1|\n        Out.ar(out, SinOsc.ar)\n    }\n).add;\n",
+            "Foo {\n    *bar { |aaaaaaaaaaaaa = 1, bbbbbbbbbbbbbbbb = 2, cccccccccccccccccc = 3,\n        ddddddddddddddddddd = 4|\n        ^aaaaaaaaaaaaa\n    }\n}\n",
+        ] {
+            assert_layout(src);
+        }
+        // Commas are added where none were, then the list is filled.
+        assert_eq!(
+            format(
+                "g = { |aaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbb ccccccccccccccccccccccc ddddddddddddddddd| 1 };\n"
+            ),
+            "g = { |aaaaaaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbbbbb, ccccccccccccccccccccccc,\n    ddddddddddddddddd|\n    1\n};\n"
+        );
+        // A comment in a default opens its brackets, not the parameters:
+        // `format` checks that a second pass keeps what the first made.
+        format("{ |a(b + 1), d = ([ /*c*/ 1, 2])| a }\n");
+        // An `arg` list, which a comment keeps from going between pipes.
+        assert_layout(
+            "f = { arg aaaaaaaaaaaaaaaa, /* why */ bbbbbbbbbbbbbbbbbb, cccccccccccccccccc,\n    dddddddddddddddd;\n    aaaaaaaaaaaaaaaa\n};\n",
         );
     }
 
